@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include "level2.h"
 
 // Max client stations the BL602 SoftAP usually tracks internally
@@ -134,6 +135,35 @@ static bool get_form_field(const char *body, const char *key, char *out_val, siz
     return true;
 }
 
+// Case-insensitive strstr (HTTP header names are case-insensitive)
+static const char *find_nocase(const char *hay, const char *needle) {
+    size_t n = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < n && hay[i] &&
+               tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == n) return hay;
+    }
+    return NULL;
+}
+
+// True once the buffered request is complete: the header block has ended and, if a
+// Content-Length header is present, that many body bytes have arrived.
+static bool http_request_complete(const char *buf, int len) {
+    const char *hdr_end = strstr(buf, "\r\n\r\n");
+    if (!hdr_end) return false;
+
+    static const char cl_name[] = "\r\nContent-Length:";
+    const char *cl = find_nocase(buf, cl_name);
+    if (!cl || cl > hdr_end) return true; // No body expected
+
+    long want = strtol(cl + sizeof(cl_name) - 1, NULL, 10);
+    int have = len - (int)(hdr_end + 4 - buf);
+    return have >= want;
+}
+
 static void http_server_task(void *pvParameters) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
@@ -171,10 +201,10 @@ static void http_server_task(void *pvParameters) {
         if (client_fd < 0) continue;
         printf("Accepted fd %d", client_fd);
         
-        // Define a 5-second timeout structure
+        // Per-call timeout of 500 ms for read() and send()
         struct timeval timeout;
-        timeout.tv_sec = 0;       // 5 seconds
-        timeout.tv_usec = 500000;      // 0 microseconds
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 500000;
 
         // Set Receive Timeout
         if (setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
@@ -190,15 +220,22 @@ static void http_server_task(void *pvParameters) {
         int total_read = 0;
         int read_len = 0;
         const int capacity = 1023; // Save 1 byte at the end for '\0'
+        bool request_complete = false;
 
-        // Accumulate data into chunk until capacity is reached
-        while (total_read == 0) {
+        // Keep reading until the whole request (headers + Content-Length body) is in,
+        // the buffer is full, the peer closes, or a read times out. Headers and body
+        // may arrive in separate TCP segments.
+        while (total_read < capacity) {
             read_len = read(client_fd, chunk + total_read, capacity - total_read);
 
             if (read_len > 0) {
                 total_read += read_len;
                 chunk[total_read] = '\0'; // Guarantee valid string termination at all times
-            } 
+                if (http_request_complete(chunk, total_read)) {
+                    request_complete = true;
+                    break;
+                }
+            }
             else if (read_len == 0) {
                 // Connection closed by peer
                 printf("Client on fd %d closed connection. Read %d total bytes.\n", client_fd, total_read);
@@ -231,7 +268,11 @@ static void http_server_task(void *pvParameters) {
 
             if (strncmp(chunk, "POST", 4) == 0) {
                 char *body_start = strstr(chunk, "\r\n\r\n");
-                if (body_start) {
+                // Only save a complete body: a partial one could hold a cut-off password
+                if (!request_complete) {
+                    printf("Incomplete POST on fd %d (%d bytes), settings not saved\r\n",
+                           client_fd, total_read);
+                } else if (body_start) {
                     body_start += 4;
                     char val_buf[64];
 

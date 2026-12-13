@@ -27,6 +27,22 @@
 #define IP_PROTO_ICMP 1
 #endif
 
+#ifndef IP_PROTO_UDP
+#define IP_PROTO_UDP 17
+#endif
+
+// DHCP fixed-header fields we touch: flags (offset 10), yiaddr (16) and chaddr (28..33)
+#define DHCP_FLAGS_OFFSET   10
+#define DHCP_YIADDR_OFFSET  16
+#define DHCP_CHADDR_OFFSET  28
+#define DHCP_MIN_FIELDS_LEN (DHCP_CHADDR_OFFSET + ETH_HWADDR_LEN)
+
+// The NAT table is touched from the Wi-Fi RX path, the tcpip thread (STA linkoutput)
+// and the event loop (refresh on station disconnect). Every access goes through
+// these short critical sections.
+#define NAT_LOCK()   taskENTER_CRITICAL()
+#define NAT_UNLOCK() taskEXIT_CRITICAL()
+
 // Max client stations the BL602 SoftAP usually tracks internally
 #define AP_MAX_STA_COUNT 7
 
@@ -266,6 +282,39 @@ static inline int is_mcast_or_bcast_mac(const uint8_t *mac) {
     return (mac[0] & 0x01) != 0;
 }
 
+// -------------------------------------------------------------------
+// Bounds-checked header accessors. All parsing reads from p->payload,
+// so every check is against p->len (the first pbuf), never p->tot_len.
+// -------------------------------------------------------------------
+
+// IPv4 header of an Ethernet frame, or NULL if it is not fully present.
+static struct ip_hdr *frame_ip_hdr(struct pbuf *p, uint16_t *ihl_out) {
+    if (p->len < SIZEOF_ETH_HDR + IP_HLEN) return NULL;
+    struct ip_hdr *iph = (struct ip_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
+    uint16_t ihl = IPH_HL(iph) * 4;
+    if (IPH_V(iph) != 4 || ihl < IP_HLEN || p->len < SIZEOF_ETH_HDR + ihl) return NULL;
+    *ihl_out = ihl;
+    return iph;
+}
+
+// UDP header following an IPv4 header, or NULL if not UDP or truncated.
+static struct udp_hdr *frame_udp_hdr(struct pbuf *p, struct ip_hdr *iph, uint16_t ihl) {
+    if (IPH_PROTO(iph) != IP_PROTO_UDP) return NULL;
+    if (p->len < SIZEOF_ETH_HDR + ihl + UDP_HLEN) return NULL;
+    return (struct udp_hdr *)((uint8_t *)iph + ihl);
+}
+
+// True if the DHCP fields up to and including chaddr are present.
+static bool frame_has_dhcp_fields(struct pbuf *p, uint16_t ihl) {
+    return p->len >= SIZEOF_ETH_HDR + ihl + UDP_HLEN + DHCP_MIN_FIELDS_LEN;
+}
+
+// ARP header of an Ethernet frame, or NULL if truncated.
+static struct etharp_hdr *frame_arp_hdr(struct pbuf *p) {
+    if (p->len < SIZEOF_ETH_HDR + sizeof(struct etharp_hdr)) return NULL;
+    return (struct etharp_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
+}
+
 
 static void log_arp_packet(const char *dir, struct pbuf *p) {
     if (!p || p->len < SIZEOF_ETH_HDR + sizeof(struct etharp_hdr)) return;
@@ -304,15 +353,17 @@ static void log_arp_packet(const char *dir, struct pbuf *p) {
 
 
 static void log_icmp_packet(const char *dir, struct pbuf *p) {
-    if (p->len < SIZEOF_ETH_HDR + SIZEOF_IPH) return;
+    if (!p || p->len < SIZEOF_ETH_HDR) return;
 
     struct eth_hdr *eth = (struct eth_hdr *)p->payload;
     if (lwip_ntohs(eth->type) != ETHTYPE_IP) return;
 
-    struct ip_hdr *iphdr = (struct ip_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
-    
-    if (IPH_PROTO(iphdr) == IP_PROTO_ICMP) {
-        uint16_t ip_hdr_len = IPH_HL(iphdr) * 4;
+    uint16_t ip_hdr_len;
+    struct ip_hdr *iphdr = frame_ip_hdr(p, &ip_hdr_len);
+    if (!iphdr) return;
+
+    if (IPH_PROTO(iphdr) == IP_PROTO_ICMP &&
+        p->len >= SIZEOF_ETH_HDR + ip_hdr_len + sizeof(struct icmp_echo_hdr)) {
         struct icmp_echo_hdr *icmp = (struct icmp_echo_hdr *)((uint8_t *)iphdr + ip_hdr_len);
 
         char src_str[16], dst_str[16];
@@ -329,16 +380,19 @@ static void log_icmp_packet(const char *dir, struct pbuf *p) {
 }
 
 static void log_dhcp_packet(const char *dir, struct pbuf *p) {
-    if (!p || p->len < SIZEOF_ETH_HDR + SIZEOF_IPH + sizeof(struct udp_hdr) + 240) return;
+    if (!p || p->len < SIZEOF_ETH_HDR) return;
 
     struct eth_hdr *eth = (struct eth_hdr *)p->payload;
     if (lwip_ntohs(eth->type) != ETHTYPE_IP) return;
 
-    struct ip_hdr *iphdr = (struct ip_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
-    if (IPH_PROTO(iphdr) != 17) return; // Not UDP
+    uint16_t ip_hdr_len;
+    struct ip_hdr *iphdr = frame_ip_hdr(p, &ip_hdr_len);
+    if (!iphdr) return;
+    struct udp_hdr *udphdr = frame_udp_hdr(p, iphdr, ip_hdr_len);
+    if (!udphdr) return; // Not UDP or truncated
+    // Need the full 236-byte BOOTP header plus the 4-byte magic cookie
+    if (p->len < SIZEOF_ETH_HDR + ip_hdr_len + UDP_HLEN + 240) return;
 
-    uint16_t ip_hdr_len = IPH_HL(iphdr) * 4;
-    struct udp_hdr *udphdr = (struct udp_hdr *)((uint8_t *)iphdr + ip_hdr_len);
     uint16_t src_port = lwip_ntohs(udphdr->src);
     uint16_t dst_port = lwip_ntohs(udphdr->dest);
 
@@ -421,6 +475,13 @@ static void log_dhcp_packet(const char *dir, struct pbuf *p) {
 
 
 static void print_nat_table(void) {
+    // Take a snapshot under the lock and print outside it: printf is far too slow
+    // to run inside a critical section.
+    nat_entry_t snap[MAX_NAT_ENTRIES];
+    NAT_LOCK();
+    memcpy(snap, g_nat_table, sizeof(snap));
+    NAT_UNLOCK();
+
     printf("\r\n=== NAT Table Contents ===\r\n");
     printf("Slot | IP Address       | MAC Address       | Last Seen\r\n");
     printf("-----+------------------+-------------------+-----------\r\n");
@@ -429,19 +490,19 @@ static void print_nat_table(void) {
 
     for (int i = 0; i < MAX_NAT_ENTRIES; i++) {
         // Skip empty entries (ip == 0)
-        if (g_nat_table[i].ip == 0) {
+        if (snap[i].ip == 0) {
             continue;
         }
 
         // Extract IP bytes directly (handles network byte order portably)
-        uint8_t *ip = (uint8_t *)&g_nat_table[i].ip;
-        const uint8_t *mac = g_nat_table[i].mac;
+        uint8_t *ip = (uint8_t *)&snap[i].ip;
+        const uint8_t *mac = snap[i].mac;
 
         printf("[%02d] | %-3u.%-3u.%-3u.%-3u | %02X:%02X:%02X:%02X:%02X:%02X | %u\r\n",
                i,
                ip[0], ip[1], ip[2], ip[3],
                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-               g_nat_table[i].last_seen);
+               (unsigned int)snap[i].last_seen);
 
         active_count++;
     }
@@ -461,53 +522,66 @@ static void update_nat_table(uint32_t ip, const uint8_t *mac) {
         (g_ap_netif && ip == netif_ip4_addr(g_ap_netif)->addr)) return;
 
     uint32_t now = xTaskGetTickCount();
+    int empty_idx = -1;
     int oldest_idx = 0;
-    uint32_t oldest_time = 0xFFFFFFFF;
+    uint32_t oldest_age = 0;
+    bool added = false;
+    int i;
 
-    for (int i = 0; i < MAX_NAT_ENTRIES; i++) {
-        // Match existing entry
+    NAT_LOCK();
+    // Scan the whole table for an existing entry before using a free slot,
+    // otherwise a hole left by a purge would create a duplicate for this IP.
+    for (i = 0; i < MAX_NAT_ENTRIES; i++) {
         if (g_nat_table[i].ip == ip) {
-            memcpy(g_nat_table[i].mac, mac, 6);
-            g_nat_table[i].last_seen = now;
-            return;
+            break;
         }
-        // Match empty slot
         if (g_nat_table[i].ip == 0) {
-            g_nat_table[i].ip = ip;
-            memcpy(g_nat_table[i].mac, mac, 6);
-            g_nat_table[i].last_seen = now;
-			print_nat_table();
-            return;
+            if (empty_idx < 0) empty_idx = i;
+            continue;
         }
-        // Track oldest entry for eviction if full
-        if (g_nat_table[i].last_seen < oldest_time) {
-            oldest_time = g_nat_table[i].last_seen;
+        uint32_t age = now - g_nat_table[i].last_seen; // wrap-safe tick difference
+        if (age >= oldest_age) {
+            oldest_age = age;
             oldest_idx = i;
         }
     }
+    if (i == MAX_NAT_ENTRIES) {
+        // Not found: take a free slot, or evict the least recently seen entry
+        i = (empty_idx >= 0) ? empty_idx : oldest_idx;
+        g_nat_table[i].ip = ip;
+        added = true;
+    }
+    memcpy(g_nat_table[i].mac, mac, ETH_HWADDR_LEN);
+    g_nat_table[i].last_seen = now;
+    NAT_UNLOCK();
 
-    // Table is full: Evict oldest entry
-    g_nat_table[oldest_idx].ip = ip;
-    memcpy(g_nat_table[oldest_idx].mac, mac, 6);
-    g_nat_table[oldest_idx].last_seen = now;
+    if (added) {
+        print_nat_table();
+    }
 }
 
 void refresh_nat_entries(void) {
-    uint8_t active_macs[AP_MAX_STA_COUNT][6];
+    uint8_t active_macs[AP_MAX_STA_COUNT][ETH_HWADDR_LEN];
     uint8_t active_count = 0;
 
-    // 1. Gather MAC addresses of all currently connected STAs
+    // 1. Gather MAC addresses of stations that are really connected.
+    //    A slot can return success while unused (is_used == 0) and still hold the
+    //    MAC of the station that just left, so is_used must be checked.
     for (uint8_t i = 0; i < AP_MAX_STA_COUNT; i++) {
         wifi_sta_basic_info_t sta;
         memset(&sta, 0, sizeof(sta));
 
-        if (wifi_mgmr_ap_sta_info_get((struct wifi_sta_basic_info *)&sta, i) == 0) {
-            memcpy(active_macs[active_count], sta.sta_mac, 6);
+        if (wifi_mgmr_ap_sta_info_get((struct wifi_sta_basic_info *)&sta, i) == 0 && sta.is_used) {
+            memcpy(active_macs[active_count], sta.sta_mac, ETH_HWADDR_LEN);
             active_count++;
         }
     }
 
     // 2. Clear NAT entries whose MAC address is no longer in the active list
+    uint8_t purged_macs[MAX_NAT_ENTRIES][ETH_HWADDR_LEN];
+    int purged_count = 0;
+
+    NAT_LOCK();
     for (int i = 0; i < MAX_NAT_ENTRIES; i++) {
         if (g_nat_table[i].ip == 0) {
             continue; // Skip inactive/empty slots
@@ -515,26 +589,33 @@ void refresh_nat_entries(void) {
 
         bool is_active = false;
         for (uint8_t j = 0; j < active_count; j++) {
-            if (memcmp(g_nat_table[i].mac, active_macs[j], 6) == 0) {
+            if (memcmp(g_nat_table[i].mac, active_macs[j], ETH_HWADDR_LEN) == 0) {
                 is_active = true;
                 break;
             }
         }
 
         if (!is_active) {
-            printf("[APP] [NAT] Purging stale entry for MAC: %02X:%02X:%02X:%02X:%02X:%02X\r\n",
-                   g_nat_table[i].mac[0], g_nat_table[i].mac[1], g_nat_table[i].mac[2],
-                   g_nat_table[i].mac[3], g_nat_table[i].mac[4], g_nat_table[i].mac[5]);
-            
+            memcpy(purged_macs[purged_count++], g_nat_table[i].mac, ETH_HWADDR_LEN);
             memset(&g_nat_table[i], 0, sizeof(nat_entry_t));
         }
     }
-	print_nat_table();
+    NAT_UNLOCK();
+
+    for (int i = 0; i < purged_count; i++) {
+        printf("[APP] [NAT] Purging stale entry for MAC: %02X:%02X:%02X:%02X:%02X:%02X\r\n",
+               purged_macs[i][0], purged_macs[i][1], purged_macs[i][2],
+               purged_macs[i][3], purged_macs[i][4], purged_macs[i][5]);
+    }
+    print_nat_table();
 }
 
+// Returns 1 if the MAC belongs to a client in the NAT table
 int lookup_nat_table_by_mac(const uint8_t *mac) {
     if (mac == NULL) return 0;
 
+    int found = 0;
+    NAT_LOCK();
     for (int i = 0; i < MAX_NAT_ENTRIES; i++) {
         // Skip unused slots
         if (g_nat_table[i].ip == 0) {
@@ -542,44 +623,53 @@ int lookup_nat_table_by_mac(const uint8_t *mac) {
         }
 
         // Compare 6-byte MAC address
-        if (memcmp(g_nat_table[i].mac, mac, 6) == 0) {
-            // Zero out the slot to mark it as empty for future updates
-            return 1;
+        if (memcmp(g_nat_table[i].mac, mac, ETH_HWADDR_LEN) == 0) {
+            found = 1;
+            break;
         }
     }
-	return 0;
+    NAT_UNLOCK();
+    return found;
 }
 
-// Helper: Lookup client MAC address from target IP
-static uint8_t* lookup_nat_table(uint32_t ip) {
+// Helper: Lookup client MAC address from target IP.
+// The MAC is copied into mac_out (may be NULL when only presence matters), so no
+// caller keeps a pointer into the table that a concurrent purge could zero.
+static bool lookup_nat_table(uint32_t ip, uint8_t *mac_out) {
+    if (ip == 0) return false; // ip 0 marks an empty slot, never a real client
+
+    bool found = false;
+    NAT_LOCK();
     for (int i = 0; i < MAX_NAT_ENTRIES; i++) {
         if (g_nat_table[i].ip == ip) {
-            return g_nat_table[i].mac;
+            if (mac_out) memcpy(mac_out, g_nat_table[i].mac, ETH_HWADDR_LEN);
+            found = true;
+            break;
         }
     }
-    return NULL;
+    NAT_UNLOCK();
+    return found;
 }
 
 // -------------------------------------------------------------------
 // 1. Outbound Link Output Hook
 // -------------------------------------------------------------------
 static err_t mac_nat_sta_linkoutput(struct netif *netif, struct pbuf *p) {
-    struct eth_hdr *eth = (struct eth_hdr *)p->payload;
+    if (p && p->len >= SIZEOF_ETH_HDR && g_ap_netif) {
+        struct eth_hdr *eth = (struct eth_hdr *)p->payload;
 
-    // Check if the target MAC belongs to an AP-connected client
-    if (g_ap_netif && lookup_nat_table_by_mac(eth->dest.addr)) {
-		
-		log_dhcp_packet("REDIRECTED STA->AP", p);
-	
-		log_icmp_packet("REDIRECTED STA->AP", p);
-		
-		log_arp_packet("REDIRECTED STA->AP", p);
-        
-        // REWRITE: Change Source MAC from STA MAC to AP MAC
-        SMEMCPY(eth->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+        // Check if the target MAC belongs to an AP-connected client
+        if (lookup_nat_table_by_mac(eth->dest.addr)) {
+            log_dhcp_packet("REDIRECTED STA->AP", p);
+            log_icmp_packet("REDIRECTED STA->AP", p);
+            log_arp_packet("REDIRECTED STA->AP", p);
 
-        // Redirect packet down to the AP Wi-Fi driver
-        return g_ap_netif->linkoutput(g_ap_netif, p);
+            // REWRITE: Change Source MAC from STA MAC to AP MAC
+            SMEMCPY(eth->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+
+            // Redirect packet down to the AP Wi-Fi driver
+            return g_ap_netif->linkoutput(g_ap_netif, p);
+        }
     }
     return original_sta_linkoutput(netif, p);
 }
@@ -588,54 +678,55 @@ static err_t mac_nat_sta_linkoutput(struct netif *netif, struct pbuf *p) {
 // 2. Outbound Hook (SoftAP Clients -> BL602 -> Upstream Router)
 // -------------------------------------------------------------------
 static err_t mac_nat_ap_input(struct pbuf *p, struct netif *netif) {
-    if (!p || !p->payload || !g_sta_netif) return original_ap_input(p, netif);
+    if (!p || !p->payload || !g_sta_netif || p->len < SIZEOF_ETH_HDR) return original_ap_input(p, netif);
 
-// LOG ALL OUTBOUND DHCP PACKETS
+    // LOG ALL OUTBOUND DHCP PACKETS
     log_dhcp_packet("OUTBOUND AP->STA", p);
-	
     log_icmp_packet("OUTBOUND AP->STA", p);
-	
-	log_arp_packet("OUTBOUND AP->STA", p);
-	
-	net_log_packet(true, (const uint8_t *)p->payload, p->tot_len);
+    log_arp_packet("OUTBOUND AP->STA", p);
+    net_log_packet(true, (const uint8_t *)p->payload, p->len);
 
     struct eth_hdr *eth = (struct eth_hdr *)p->payload;
     uint16_t type = lwip_ntohs(eth->type);
     int is_bcast_mcast = is_mcast_or_bcast_mac(eth->dest.addr);
     int is_dhcp_request = 0;
+    uint16_t ip_hdr_len = 0;
 
-    // Detect outbound DHCP Request/Discover (UDP Port 67)
-    if (type == ETHTYPE_IP && p->len >= SIZEOF_ETH_HDR + SIZEOF_IPH + sizeof(struct udp_hdr)) {
-        struct ip_hdr *iphdr = (struct ip_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
-        if (IPH_PROTO(iphdr) == 17) { // UDP
-            uint16_t ip_hdr_len = IPH_HL(iphdr) * 4;
-            struct udp_hdr *udphdr = (struct udp_hdr *)((uint8_t *)iphdr + ip_hdr_len);
-            if (lwip_ntohs(udphdr->dest) == 67) {
-                is_dhcp_request = 1;
-            }
-        }
-    }
-
-    // Learn client MAC mapping from incoming IP or ARP traffic
     if (type == ETHTYPE_IP) {
-        struct ip_hdr *iphdr = (struct ip_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
+        struct ip_hdr *iphdr = frame_ip_hdr(p, &ip_hdr_len);
+        if (!iphdr) {
+            // Truncated or malformed: let lwIP validate and drop it
+            return original_ap_input(p, netif);
+        }
+
+        // Detect outbound DHCP Request/Discover (UDP Port 67)
+        struct udp_hdr *udphdr = frame_udp_hdr(p, iphdr, ip_hdr_len);
+        if (udphdr && lwip_ntohs(udphdr->dest) == 67 && frame_has_dhcp_fields(p, ip_hdr_len)) {
+            is_dhcp_request = 1;
+        }
+
+        // Learn client MAC mapping from incoming IP traffic
         if (iphdr->src.addr != 0) {
             update_nat_table(iphdr->src.addr, eth->src.addr);
         }
 
-        // Pass unicast packets targeting local BL602 IPs directly to local stack
+        // Pass unicast packets targeting local BL602 IPs (or other AP clients) to the STA stack
         if (!is_bcast_mcast) {
             uint32_t dest_ip = iphdr->dest.addr;
-            if (dest_ip == netif_ip4_addr(netif)->addr || 
-               (g_sta_netif && dest_ip == netif_ip4_addr(g_sta_netif)->addr) ||
-			   (lookup_nat_table(dest_ip) != NULL) ) {
-				SMEMCPY(eth->dest.addr, g_sta_netif->hwaddr, ETH_HWADDR_LEN);
+            if (dest_ip == netif_ip4_addr(netif)->addr ||
+                dest_ip == netif_ip4_addr(g_sta_netif)->addr ||
+                lookup_nat_table(dest_ip, NULL)) {
+                SMEMCPY(eth->dest.addr, g_sta_netif->hwaddr, ETH_HWADDR_LEN);
                 return g_sta_netif->input(p, g_sta_netif);
             }
         }
-    } 
+    }
     else if (type == ETHTYPE_ARP) {
-        struct etharp_hdr *arphdr = (struct etharp_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
+        struct etharp_hdr *arphdr = frame_arp_hdr(p);
+        if (!arphdr) {
+            return original_ap_input(p, netif);
+        }
+
         uint32_t target_ip, src_ip;
         memcpy(&target_ip, &arphdr->dipaddr, sizeof(target_ip));
         memcpy(&src_ip, &arphdr->sipaddr, sizeof(src_ip));
@@ -644,51 +735,46 @@ static err_t mac_nat_ap_input(struct pbuf *p, struct netif *netif) {
             update_nat_table(src_ip, eth->src.addr);
         }
 
-
-		if (target_ip == netif_ip4_addr(netif)->addr || 
-		   (g_sta_netif && target_ip == netif_ip4_addr(g_sta_netif)->addr) ||
-		   (lookup_nat_table(target_ip) != NULL) ) {
-			return g_sta_netif->input(p, g_sta_netif);
-		}
+        if (target_ip == netif_ip4_addr(netif)->addr ||
+            target_ip == netif_ip4_addr(g_sta_netif)->addr ||
+            lookup_nat_table(target_ip, NULL)) {
+            return g_sta_netif->input(p, g_sta_netif);
+        }
     }
 
-    // Allocate copy for forwarding upstream over STA interface
+    // Allocate copy for forwarding upstream over STA interface.
+    // q is a single contiguous PBUF_RAM buffer of tot_len >= p->len bytes, so every
+    // offset validated against p->len above is also valid in q.
     struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
-	if (q) {
-        pbuf_copy(q, p);
-        struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
+    if (q) {
+        if (pbuf_copy(q, p) == ERR_OK) {
+            struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
 
-        if (type == ETHTYPE_ARP) {
-            struct etharp_hdr *arphdr_q = (struct etharp_hdr *)((uint8_t *)q->payload + SIZEOF_ETH_HDR);
-            memcpy(&arphdr_q->shwaddr, g_sta_netif->hwaddr, ETH_HWADDR_LEN);
+            if (type == ETHTYPE_ARP) {
+                struct etharp_hdr *arphdr_q = (struct etharp_hdr *)((uint8_t *)q->payload + SIZEOF_ETH_HDR);
+                memcpy(&arphdr_q->shwaddr, g_sta_netif->hwaddr, ETH_HWADDR_LEN);
+            }
+
+            // Rewrite L2 Source MAC to STA MAC for upstream transmission
+            memcpy(eth_q->src.addr, g_sta_netif->hwaddr, ETH_HWADDR_LEN);
+
+            // Force the DHCP broadcast flag so the server's reply reaches us
+            if (is_dhcp_request) {
+                uint8_t *udp_q = (uint8_t *)q->payload + SIZEOF_ETH_HDR + ip_hdr_len;
+                uint8_t *dhcp_payload = udp_q + UDP_HLEN;
+
+                uint16_t flags;
+                memcpy(&flags, dhcp_payload + DHCP_FLAGS_OFFSET, 2);
+                flags = lwip_htons(lwip_ntohs(flags) | 0x8000);
+                memcpy(dhcp_payload + DHCP_FLAGS_OFFSET, &flags, 2);
+
+                // Zero out UDP checksum because we altered the UDP payload
+                // (0 means "no checksum" in IPv4 UDP, which is perfectly valid for DHCP)
+                ((struct udp_hdr *)udp_q)->chksum = 0;
+            }
+
+            original_sta_linkoutput(g_sta_netif, q);
         }
-
-        // Rewrite L2 Source MAC to STA MAC for upstream transmission
-        memcpy(eth_q->src.addr, g_sta_netif->hwaddr, ETH_HWADDR_LEN);
-
-        // --- NEW FIX: Force DHCP Broadcast Flag ---
-        if (is_dhcp_request) {
-            struct ip_hdr *iphdr_q = (struct ip_hdr *)((uint8_t *)q->payload + SIZEOF_ETH_HDR);
-            uint16_t ip_hdr_len_q = IPH_HL(iphdr_q) * 4;
-            struct udp_hdr *udphdr_q = (struct udp_hdr *)((uint8_t *)iphdr_q + ip_hdr_len_q);
-            
-            // Offset to DHCP payload
-            uint8_t *dhcp_payload = (uint8_t *)udphdr_q + sizeof(struct udp_hdr);
-
-            // Read, modify, and write the DHCP flags (offset 10)
-            uint16_t flags;
-            memcpy(&flags, dhcp_payload + 10, 2);
-            flags = lwip_ntohs(flags) | 0x8000; // Force broadcast bit
-            flags = lwip_htons(flags);
-            memcpy(dhcp_payload + 10, &flags, 2);
-
-            // Zero out UDP checksum because we altered the UDP payload 
-            // (0 means "no checksum" in IPv4 UDP, which is perfectly valid for DHCP)
-            udphdr_q->chksum = 0;
-        }
-        // ------------------------------------------
-
-        original_sta_linkoutput(g_sta_netif, q);
         pbuf_free(q);
     }
 
@@ -709,61 +795,59 @@ static err_t mac_nat_ap_input(struct pbuf *p, struct netif *netif) {
 // 3. Inbound Hook (Upstream Router -> BL602 -> SoftAP Clients)
 // -------------------------------------------------------------------
 static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
-    if (!p || !p->payload) return original_sta_input(p, netif);
-
-    // LOG ALL OUTBOUND DHCP PACKETS
-    log_dhcp_packet("INBOUND STA->AP", p);
-	
-	log_icmp_packet("INBOUND STA->AP", p);
-	
-	log_arp_packet("INBOUND STA->AP", p);
-	
-	net_log_packet(false, (const uint8_t *)p->payload, p->tot_len);
-	
+    if (!p || !p->payload || p->len < SIZEOF_ETH_HDR) return original_sta_input(p, netif);
 
     struct eth_hdr *eth = (struct eth_hdr *)p->payload;
-    uint16_t type = lwip_ntohs(eth->type);
-    int is_bcast_mcast = is_mcast_or_bcast_mac(eth->dest.addr);
 
-    // Loopback protection: Drop/ignore packets sent by BL602 itself
+    // Echo protection: the upstream AP re-broadcasts frames we transmitted, so they
+    // come back with our own MAC as source. Those carry client IP/ARP data rewritten
+    // with our MAC; handing them to the local stack would make lwIP map client IPs to
+    // our own MAC in its ARP cache. Drop them before anything else looks at them.
     if (memcmp(eth->src.addr, g_sta_netif->hwaddr, ETH_HWADDR_LEN) == 0 ||
         (g_ap_netif && memcmp(eth->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN) == 0)) {
-        return original_sta_input(p, netif);
+        pbuf_free(p);
+        return ERR_OK;
     }
 
+    log_dhcp_packet("INBOUND STA->AP", p);
+    log_icmp_packet("INBOUND STA->AP", p);
+    log_arp_packet("INBOUND STA->AP", p);
+    net_log_packet(false, (const uint8_t *)p->payload, p->len);
+
+    uint16_t type = lwip_ntohs(eth->type);
+    int is_bcast_mcast = is_mcast_or_bcast_mac(eth->dest.addr);
+    struct ip_hdr *iphdr = NULL;
+    uint16_t ip_hdr_len = 0;
+    uint8_t client_mac[ETH_HWADDR_LEN];
+
     if (type == ETHTYPE_IP) {
-        struct ip_hdr *iphdr = (struct ip_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
-        uint16_t ip_hdr_len = IPH_HL(iphdr) * 4;
+        iphdr = frame_ip_hdr(p, &ip_hdr_len);
+        if (!iphdr) {
+            // Truncated or malformed: let lwIP validate and drop it
+            return original_sta_input(p, netif);
+        }
         uint32_t dest_ip = iphdr->dest.addr;
 
         // Intercept Inbound DHCP Replies (UDP Port 68)
-        if (IPH_PROTO(iphdr) == 17) { // UDP
-            struct udp_hdr *udphdr = (struct udp_hdr *)((uint8_t *)iphdr + ip_hdr_len);
+        struct udp_hdr *udphdr = frame_udp_hdr(p, iphdr, ip_hdr_len);
+        if (udphdr && lwip_ntohs(udphdr->dest) == 68 && frame_has_dhcp_fields(p, ip_hdr_len)) {
+            uint8_t *dhcp_payload = (uint8_t *)udphdr + UDP_HLEN;
+            uint8_t *chaddr = dhcp_payload + DHCP_CHADDR_OFFSET;
 
-            if (lwip_ntohs(udphdr->dest) == 68) {
-                uint8_t *dhcp_payload = (uint8_t *)udphdr + sizeof(struct udp_hdr);
-                uint32_t yiaddr;
-                uint8_t *chaddr = dhcp_payload + 28;
-                memcpy(&yiaddr, dhcp_payload + 16, 4);
+            // Read DHCP Flags field
+            uint16_t dhcp_flags;
+            memcpy(&dhcp_flags, dhcp_payload + DHCP_FLAGS_OFFSET, 2);
+            dhcp_flags = lwip_ntohs(dhcp_flags);
 
-                // Read DHCP Flags field (offset 10 in DHCP header)
-                uint16_t dhcp_flags;
-                memcpy(&dhcp_flags, dhcp_payload + 10, 2);
-                dhcp_flags = lwip_ntohs(dhcp_flags);
+            // If DHCP offer/ack is for BL602's own STA MAC, process locally
+            if (memcmp(chaddr, g_sta_netif->hwaddr, ETH_HWADDR_LEN) == 0) {
+                return original_sta_input(p, netif);
+            }
 
-                // If DHCP offer/ack is for BL602's own STA MAC, process locally
-                if (memcmp(chaddr, g_sta_netif->hwaddr, ETH_HWADDR_LEN) == 0) {
-                    return original_sta_input(p, netif);
-                }
-
-                //if (yiaddr != 0) {
-                //    update_nat_table(yiaddr, chaddr);
-                //}
-
-                if (g_ap_netif != NULL) {
-                    struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
-                    if (q) {
-                        pbuf_copy(q, p);
+            if (g_ap_netif != NULL) {
+                struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
+                if (q) {
+                    if (pbuf_copy(q, p) == ERR_OK) {
                         struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
 
                         // FIX FOR ANDROID vs WINDOWS:
@@ -779,64 +863,64 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
                         memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
 
                         g_ap_netif->linkoutput(g_ap_netif, q);
-                        pbuf_free(q);
                     }
-                    pbuf_free(p);
-                    return ERR_OK;
-                }
-            }
-        }
-
-        // Unicast IPv4 handling
-        if (!is_bcast_mcast) {
-            if (dest_ip == netif_ip4_addr(netif)->addr || 
-               (g_ap_netif && dest_ip == netif_ip4_addr(g_ap_netif)->addr)) {
-                return original_sta_input(p, netif);
-            }
-
-            uint8_t *real_client_mac = lookup_nat_table(dest_ip);
-            if (real_client_mac != NULL && g_ap_netif != NULL) {
-                struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
-                if (q) {
-                    pbuf_copy(q, p);
-                    struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
-
-                    memcpy(eth_q->dest.addr, real_client_mac, ETH_HWADDR_LEN);
-                    memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
-
-                    g_ap_netif->linkoutput(g_ap_netif, q);
                     pbuf_free(q);
                 }
                 pbuf_free(p);
                 return ERR_OK;
             }
         }
-    } 
+
+        // Unicast IPv4 handling
+        if (!is_bcast_mcast) {
+            if (dest_ip == netif_ip4_addr(netif)->addr ||
+               (g_ap_netif && dest_ip == netif_ip4_addr(g_ap_netif)->addr)) {
+                return original_sta_input(p, netif);
+            }
+
+            if (g_ap_netif != NULL && lookup_nat_table(dest_ip, client_mac)) {
+                struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
+                if (q) {
+                    if (pbuf_copy(q, p) == ERR_OK) {
+                        struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
+
+                        memcpy(eth_q->dest.addr, client_mac, ETH_HWADDR_LEN);
+                        memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+
+                        g_ap_netif->linkoutput(g_ap_netif, q);
+                    }
+                    pbuf_free(q);
+                }
+                pbuf_free(p);
+                return ERR_OK;
+            }
+        }
+    }
     else if (type == ETHTYPE_ARP) {
-        struct etharp_hdr *arphdr = (struct etharp_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
+        struct etharp_hdr *arphdr = frame_arp_hdr(p);
+        if (!arphdr) {
+            return original_sta_input(p, netif);
+        }
         uint16_t opcode = lwip_ntohs(arphdr->opcode);
         uint32_t target_ip;
         memcpy(&target_ip, &arphdr->dipaddr, sizeof(target_ip));
 
-        uint8_t *real_client_mac = lookup_nat_table(target_ip);
-        if (real_client_mac != NULL && g_ap_netif != NULL) {
+        if (g_ap_netif != NULL && lookup_nat_table(target_ip, client_mac)) {
             struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
             if (q) {
-                pbuf_copy(q, p);
-                struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
-				struct etharp_hdr *arp_q = (struct etharp_hdr *)((uint8_t *)q->payload + SIZEOF_ETH_HDR);
+                if (pbuf_copy(q, p) == ERR_OK) {
+                    struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
+                    struct etharp_hdr *arp_q = (struct etharp_hdr *)((uint8_t *)q->payload + SIZEOF_ETH_HDR);
 
-                memcpy(eth_q->dest.addr, real_client_mac, ETH_HWADDR_LEN);
-                memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
-				
-				//memcpy(&arp_q->shwaddr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+                    memcpy(eth_q->dest.addr, client_mac, ETH_HWADDR_LEN);
+                    memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
 
-                if (opcode == ARP_REPLY) {
-                    
-                    memcpy(&arp_q->dhwaddr, real_client_mac, ETH_HWADDR_LEN);
+                    if (opcode == ARP_REPLY) {
+                        memcpy(&arp_q->dhwaddr, client_mac, ETH_HWADDR_LEN);
+                    }
+
+                    g_ap_netif->linkoutput(g_ap_netif, q);
                 }
-
-                g_ap_netif->linkoutput(g_ap_netif, q);
                 pbuf_free(q);
             }
             pbuf_free(p);
@@ -846,22 +930,20 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
 
     // Generic Multicast/Broadcast Forwarding (STA -> SoftAP Clients)
     if (is_bcast_mcast && g_ap_netif != NULL) {
-        if (type == ETHTYPE_IP) {
-            struct ip_hdr *iphdr = (struct ip_hdr *)((uint8_t *)p->payload + SIZEOF_ETH_HDR);
-            // Broadcast storm filter: If source IP belongs to a SoftAP client, don't echo back
-            if (lookup_nat_table(iphdr->src.addr) != NULL) {
-                return original_sta_input(p, netif); 
-            }
+        // Broadcast storm filter: If source IP belongs to a SoftAP client, don't echo back
+        if (iphdr != NULL && lookup_nat_table(iphdr->src.addr, NULL)) {
+            return original_sta_input(p, netif);
         }
         struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
         if (q) {
-            pbuf_copy(q, p);
-            struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
+            if (pbuf_copy(q, p) == ERR_OK) {
+                struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
 
-            // Rewrite L2 Source MAC to SoftAP MAC
-            memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+                // Rewrite L2 Source MAC to SoftAP MAC
+                memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
 
-            g_ap_netif->linkoutput(g_ap_netif, q);
+                g_ap_netif->linkoutput(g_ap_netif, q);
+            }
             pbuf_free(q);
         }
         // Deliver original frame to local STA stack
