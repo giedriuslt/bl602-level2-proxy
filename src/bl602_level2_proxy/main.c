@@ -425,6 +425,7 @@ void app_mac_nat_init_from_env(void)
     // 4. Start concurrent AP + STA if credentials pass
     printf("[MAC_NAT] Verified environment variables. Starting AP+STA mode...\r\n");
     app_sta_init(sta_ssid, sta_key);
+    app_sta_wait_ip(15000); // starting the AP during DHCP confuses the SDK
 
     // Single radio: the AP has to share the upstream channel
     uint8_t sta_channel = app_sta_channel_get();

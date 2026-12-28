@@ -1044,15 +1044,39 @@ void app_ap_init(const char *ssid, const char *key, uint8_t channel)
     printf("[MAC_NAT] AP L2 Translation Layer Active on channel %d.\r\n", channel);
 }
 
-// Channel of the current upstream connection, or 0 if not connected
-uint8_t app_sta_channel_get(void)
+static bool sta_is_connected(void)
 {
     int state = WIFI_STATE_UNKNOWN;
     wifi_mgmr_state_get(&state);
-    if (state != WIFI_STATE_CONNECTED_IP_GETTING &&
-        state != WIFI_STATE_CONNECTED_IP_GOT &&
-        state != WIFI_STATE_WITH_AP_CONNECTED_IP_GETTING &&
-        state != WIFI_STATE_WITH_AP_CONNECTED_IP_GOT) {
+    return state == WIFI_STATE_CONNECTED_IP_GETTING ||
+           state == WIFI_STATE_CONNECTED_IP_GOT ||
+           state == WIFI_STATE_WITH_AP_CONNECTED_IP_GETTING ||
+           state == WIFI_STATE_WITH_AP_CONNECTED_IP_GOT;
+}
+
+// True while connected but still waiting for DHCP. Starting or stopping the AP in this
+// phase makes the SDK take the AP's own address for the station's: it reports GOT_IP
+// early and cancels its DHCP timeout. Look at the address itself, because the SDK's
+// GOT_IP event and state can be wrong for that same reason.
+static bool sta_is_waiting_for_ip(void)
+{
+    return sta_is_connected() && netif_ip4_addr(wifi_mgmr_sta_netif_get())->addr == 0;
+}
+
+// Wait until the station has its IP. Returns early if it isn't connected.
+void app_sta_wait_ip(uint32_t timeout_ms)
+{
+    TickType_t start = xTaskGetTickCount();
+    while (sta_is_waiting_for_ip() &&
+           (xTaskGetTickCount() - start) < pdMS_TO_TICKS(timeout_ms)) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+
+// Channel of the current upstream connection, or 0 if not connected
+uint8_t app_sta_channel_get(void)
+{
+    if (!sta_is_connected()) {
         return 0;
     }
 
@@ -1083,6 +1107,12 @@ static bool wait_ap_stopped(void)
 static void ap_follow_task(void *pvParameters)
 {
     while (1) {
+        // Ends when the IP arrives, or when the SDK's DHCP timeout drops the connection
+        // (a later reconnect then wakes this task again)
+        while (sta_is_waiting_for_ip()) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+
         uint8_t channel = app_sta_channel_get();
 
         if (channel != 0 && channel != g_ap_channel) {

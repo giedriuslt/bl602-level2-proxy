@@ -1,6 +1,7 @@
 void app_ap_init(const char *ssid, const char *key, uint8_t channel);
 void app_sta_init(const char *ssid, const char *key);
 void app_recovery_init(uint8_t channel);
+void app_sta_wait_ip(uint32_t timeout_ms);
 uint8_t app_sta_channel_get(void);
 void app_ap_follow_start(void);
 void app_on_sta_connected(void);
