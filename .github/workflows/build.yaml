@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - 'build/**'
   workflow_dispatch:
 
 jobs:
@@ -39,7 +41,15 @@ jobs:
           chmod +x ./genromap
           ./genromap
 
+      - name: Upload firmware as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bl602_level2_proxy
+          path: bl_iot_sdk/customer_app/bl602_level2_proxy/build_out/bl602_level2_proxy.bin
+          if-no-files-found: error
+
       - name: Create GitHub Release and Upload Artifact
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: bl_iot_sdk/customer_app/bl602_level2_proxy/build_out/bl602_level2_proxy.bin
