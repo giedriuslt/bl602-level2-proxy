@@ -196,6 +196,18 @@ static void event_cb_wifi_event(input_event_t *event, void *private_data)
             printf("[SYS] Memory left is %d Bytes\r\n", xPortGetFreeHeapSize());
 #endif
             printf("[APP] [EVT] connected %lld\r\n", aos_now_ms());
+            app_on_sta_connected();
+        }
+        break;
+        case CODE_WIFI_ON_AP_STARTED:
+        {
+            printf("[APP] [EVT] [AP] started %lld\r\n", aos_now_ms());
+        }
+        break;
+        case CODE_WIFI_ON_AP_STOPPED:
+        {
+            printf("[APP] [EVT] [AP] stopped %lld\r\n", aos_now_ms());
+            app_on_ap_stopped();
         }
         break;
         case CODE_WIFI_ON_PRE_GOT_IP:
@@ -390,10 +402,7 @@ void app_mac_nat_init_from_env(void)
     get_env_str("DevicePSK",    ap_key,   sizeof(ap_key),   "");
 
     int boot_count = atoi(boot_str);
-    uint8_t ap_channel = (uint8_t)6;
-    if (ap_channel < 1 || ap_channel > 14) {
-        ap_channel = 6;
-    }
+    uint8_t ap_channel = 6; // Used for recovery, or until the upstream channel is known
 
     // 2. Validate both STA and AP configurations
     bool sta_ok = is_wifi_param_valid(sta_ssid, sta_key);
@@ -414,9 +423,16 @@ void app_mac_nat_init_from_env(void)
     }
 
     // 4. Start concurrent AP + STA if credentials pass
-    printf("[MAC_NAT] Verified environment variables. Starting AP+STA mode on channel %d...\r\n", ap_channel);
+    printf("[MAC_NAT] Verified environment variables. Starting AP+STA mode...\r\n");
     app_sta_init(sta_ssid, sta_key);
+
+    // Single radio: the AP has to share the upstream channel
+    uint8_t sta_channel = app_sta_channel_get();
+    if (sta_channel != 0) {
+        ap_channel = sta_channel;
+    }
     app_ap_init(ap_ssid, ap_key, ap_channel);
+    app_ap_follow_start(); // moves the AP if upstream connects late or changes channel
 }
 
 static void proc_main_entry(void *pvParameters)

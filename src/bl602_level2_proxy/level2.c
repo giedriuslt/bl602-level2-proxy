@@ -4,6 +4,7 @@
 #include <wifi_mgmr_ext.h>
 #include <FreeRTOS.h>
 #include <task.h>
+#include <hal_sys.h>
 #include "easyflash.h"
 #include "semphr.h"
 #include "lwip/netif.h"
@@ -48,6 +49,25 @@
 
 static struct netif *g_ap_netif  = NULL;
 static struct netif *g_sta_netif = NULL;
+
+// False while the AP is down or being moved to another channel. g_ap_netif itself is
+// never cleared (the SDK's netif is static), so hooks can't trip over a NULL mid-frame.
+static volatile bool g_ap_ready = false;
+
+// AP settings, kept so the AP can be restarted on another channel
+static char    g_ap_ssid[33];
+static char    g_ap_key[65];
+static uint8_t g_ap_channel = 0;
+
+#define AP_FOLLOW_EVT_STA_CONNECTED (1u << 0)
+#define AP_FOLLOW_EVT_AP_STOPPED    (1u << 1)
+#define AP_STOP_TIMEOUT_MS          10000
+static TaskHandle_t g_ap_follow_task = NULL;
+
+// AP netif to forward to, or NULL while the AP can't accept frames
+static struct netif *ap_netif_if_ready(void) {
+    return g_ap_ready ? g_ap_netif : NULL;
+}
 
 #define NET_LOG_BUF_SIZE 4096
 
@@ -655,7 +675,8 @@ static bool lookup_nat_table(uint32_t ip, uint8_t *mac_out) {
 // 1. Outbound Link Output Hook
 // -------------------------------------------------------------------
 static err_t mac_nat_sta_linkoutput(struct netif *netif, struct pbuf *p) {
-    if (p && p->len >= SIZEOF_ETH_HDR && g_ap_netif) {
+    struct netif *ap_netif = ap_netif_if_ready();
+    if (p && p->len >= SIZEOF_ETH_HDR && ap_netif) {
         struct eth_hdr *eth = (struct eth_hdr *)p->payload;
 
         // Check if the target MAC belongs to an AP-connected client
@@ -665,10 +686,10 @@ static err_t mac_nat_sta_linkoutput(struct netif *netif, struct pbuf *p) {
             log_arp_packet("REDIRECTED STA->AP", p);
 
             // REWRITE: Change Source MAC from STA MAC to AP MAC
-            SMEMCPY(eth->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+            SMEMCPY(eth->src.addr, ap_netif->hwaddr, ETH_HWADDR_LEN);
 
             // Redirect packet down to the AP Wi-Fi driver
-            return g_ap_netif->linkoutput(g_ap_netif, p);
+            return ap_netif->linkoutput(ap_netif, p);
         }
     }
     return original_sta_linkoutput(netif, p);
@@ -798,13 +819,14 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
     if (!p || !p->payload || p->len < SIZEOF_ETH_HDR) return original_sta_input(p, netif);
 
     struct eth_hdr *eth = (struct eth_hdr *)p->payload;
+    struct netif *ap_netif = ap_netif_if_ready();
 
     // Echo protection: the upstream AP re-broadcasts frames we transmitted, so they
     // come back with our own MAC as source. Those carry client IP/ARP data rewritten
     // with our MAC; handing them to the local stack would make lwIP map client IPs to
     // our own MAC in its ARP cache. Drop them before anything else looks at them.
     if (memcmp(eth->src.addr, g_sta_netif->hwaddr, ETH_HWADDR_LEN) == 0 ||
-        (g_ap_netif && memcmp(eth->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN) == 0)) {
+        (ap_netif && memcmp(eth->src.addr, ap_netif->hwaddr, ETH_HWADDR_LEN) == 0)) {
         pbuf_free(p);
         return ERR_OK;
     }
@@ -844,7 +866,7 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
                 return original_sta_input(p, netif);
             }
 
-            if (g_ap_netif != NULL) {
+            if (ap_netif != NULL) {
                 struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
                 if (q) {
                     if (pbuf_copy(q, p) == ERR_OK) {
@@ -860,9 +882,9 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
                         }
 
                         // Rewrite L2 Source MAC to SoftAP MAC
-                        memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+                        memcpy(eth_q->src.addr, ap_netif->hwaddr, ETH_HWADDR_LEN);
 
-                        g_ap_netif->linkoutput(g_ap_netif, q);
+                        ap_netif->linkoutput(ap_netif, q);
                     }
                     pbuf_free(q);
                 }
@@ -874,20 +896,20 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
         // Unicast IPv4 handling
         if (!is_bcast_mcast) {
             if (dest_ip == netif_ip4_addr(netif)->addr ||
-               (g_ap_netif && dest_ip == netif_ip4_addr(g_ap_netif)->addr)) {
+               (ap_netif && dest_ip == netif_ip4_addr(ap_netif)->addr)) {
                 return original_sta_input(p, netif);
             }
 
-            if (g_ap_netif != NULL && lookup_nat_table(dest_ip, client_mac)) {
+            if (ap_netif != NULL && lookup_nat_table(dest_ip, client_mac)) {
                 struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
                 if (q) {
                     if (pbuf_copy(q, p) == ERR_OK) {
                         struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
 
                         memcpy(eth_q->dest.addr, client_mac, ETH_HWADDR_LEN);
-                        memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+                        memcpy(eth_q->src.addr, ap_netif->hwaddr, ETH_HWADDR_LEN);
 
-                        g_ap_netif->linkoutput(g_ap_netif, q);
+                        ap_netif->linkoutput(ap_netif, q);
                     }
                     pbuf_free(q);
                 }
@@ -905,7 +927,7 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
         uint32_t target_ip;
         memcpy(&target_ip, &arphdr->dipaddr, sizeof(target_ip));
 
-        if (g_ap_netif != NULL && lookup_nat_table(target_ip, client_mac)) {
+        if (ap_netif != NULL && lookup_nat_table(target_ip, client_mac)) {
             struct pbuf *q = pbuf_alloc(PBUF_RAW_TX, p->tot_len, PBUF_RAM);
             if (q) {
                 if (pbuf_copy(q, p) == ERR_OK) {
@@ -913,13 +935,13 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
                     struct etharp_hdr *arp_q = (struct etharp_hdr *)((uint8_t *)q->payload + SIZEOF_ETH_HDR);
 
                     memcpy(eth_q->dest.addr, client_mac, ETH_HWADDR_LEN);
-                    memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+                    memcpy(eth_q->src.addr, ap_netif->hwaddr, ETH_HWADDR_LEN);
 
                     if (opcode == ARP_REPLY) {
                         memcpy(&arp_q->dhwaddr, client_mac, ETH_HWADDR_LEN);
                     }
 
-                    g_ap_netif->linkoutput(g_ap_netif, q);
+                    ap_netif->linkoutput(ap_netif, q);
                 }
                 pbuf_free(q);
             }
@@ -929,7 +951,7 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
     }
 
     // Generic Multicast/Broadcast Forwarding (STA -> SoftAP Clients)
-    if (is_bcast_mcast && g_ap_netif != NULL) {
+    if (is_bcast_mcast && ap_netif != NULL) {
         // Broadcast storm filter: If source IP belongs to a SoftAP client, don't echo back
         if (iphdr != NULL && lookup_nat_table(iphdr->src.addr, NULL)) {
             return original_sta_input(p, netif);
@@ -940,9 +962,9 @@ static err_t mac_nat_sta_input(struct pbuf *p, struct netif *netif) {
                 struct eth_hdr *eth_q = (struct eth_hdr *)q->payload;
 
                 // Rewrite L2 Source MAC to SoftAP MAC
-                memcpy(eth_q->src.addr, g_ap_netif->hwaddr, ETH_HWADDR_LEN);
+                memcpy(eth_q->src.addr, ap_netif->hwaddr, ETH_HWADDR_LEN);
 
-                g_ap_netif->linkoutput(g_ap_netif, q);
+                ap_netif->linkoutput(ap_netif, q);
             }
             pbuf_free(q);
         }
@@ -989,32 +1011,121 @@ void app_sta_init(const char *ssid, const char *key)
 }
 
 // 2. Access Point Mode Initialization & Hooks
-void app_ap_init(const char *ssid, const char *key, uint8_t channel) 
+void app_ap_init(const char *ssid, const char *key, uint8_t channel)
 {
-	//wifi_mgmr_ap_stop(NULL);
+    // Remember the settings for later channel changes (skip when restarting from them)
+    if (ssid != g_ap_ssid) {
+        snprintf(g_ap_ssid, sizeof(g_ap_ssid), "%s", ssid);
+        snprintf(g_ap_key, sizeof(g_ap_key), "%s", key);
+    }
+    g_ap_channel = channel;
+
+    // Registers the netif synchronously; the radio is started by the async call below
     wifi_interface_t ap_interface = wifi_mgmr_ap_enable();
-    wifi_mgmr_ap_start_adv(ap_interface, (char *)ssid, 0, (char *)key, channel, 0);
 
-    struct netif *ap_netif = netif_find("ap2");
-    if (ap_netif == NULL) ap_netif = netif_find("ap1");
-    if (ap_netif == NULL) ap_netif = netif_find("ap0");
-
-    if (ap_netif != NULL) {
-        g_ap_netif = ap_netif;
-        printf("[MAC_NAT] Hooking lwIP netif for AP interface: %c%c%d\r\n", 
-               ap_netif->name[0], ap_netif->name[1], ap_netif->num);
-
+    // Don't look it up by name: lwIP numbers it differently after every restart.
+    // Each restart also re-adds the netif with the SDK's own input, so hook it again.
+    struct netif *ap_netif = wifi_mgmr_ap_netif_get();
+    if (ap_netif->input != mac_nat_ap_input) {
         original_ap_input = ap_netif->input;
         ap_netif->input   = mac_nat_ap_input;
-
-        printf("[MAC_NAT] AP L2 Translation Layer Active.\r\n");
-    } else {
-        dump_all_netifs();
-        printf("[MAC_NAT] Error: AP netif interface not found!\r\n");
     }
-	if (g_sta_netif != NULL) {
-		netif_set_default(g_sta_netif);
-	}
+    g_ap_netif = ap_netif;
+    printf("[MAC_NAT] Hooked AP interface: %c%c%d\r\n",
+           ap_netif->name[0], ap_netif->name[1], ap_netif->num);
+
+    // wifi_mgmr_ap_enable() makes the AP the default netif; switch back to the STA
+    if (g_sta_netif != NULL) {
+        netif_set_default(g_sta_netif);
+    }
+
+    wifi_mgmr_ap_start_adv(ap_interface, g_ap_ssid, 0, g_ap_key, channel, 0);
+    g_ap_ready = true;
+    printf("[MAC_NAT] AP L2 Translation Layer Active on channel %d.\r\n", channel);
+}
+
+// Channel of the current upstream connection, or 0 if not connected
+uint8_t app_sta_channel_get(void)
+{
+    int state = WIFI_STATE_UNKNOWN;
+    wifi_mgmr_state_get(&state);
+    if (state != WIFI_STATE_CONNECTED_IP_GETTING &&
+        state != WIFI_STATE_CONNECTED_IP_GOT &&
+        state != WIFI_STATE_WITH_AP_CONNECTED_IP_GETTING &&
+        state != WIFI_STATE_WITH_AP_CONNECTED_IP_GOT) {
+        return 0;
+    }
+
+    // Not wifi_mgmr_channel_get(): firmware channel-switch events overwrite that value,
+    // while this one is only set by the station's connect indication.
+    wifi_mgmr_sta_connect_ind_stat_info_t info;
+    memset(&info, 0, sizeof(info));
+    wifi_mgmr_sta_connect_ind_stat_get(&info);
+    return (info.chan_id >= 1 && info.chan_id <= 14) ? info.chan_id : 0;
+}
+
+// Wait for the SDK to finish tearing the AP down
+static bool wait_ap_stopped(void)
+{
+    TickType_t start = xTaskGetTickCount();
+    TickType_t timeout = pdMS_TO_TICKS(AP_STOP_TIMEOUT_MS);
+    TickType_t elapsed;
+
+    while ((elapsed = xTaskGetTickCount() - start) < timeout) {
+        uint32_t events = 0;
+        xTaskNotifyWait(0, 0xFFFFFFFF, &events, timeout - elapsed);
+        if (events & AP_FOLLOW_EVT_AP_STOPPED) return true;
+        // A STA_CONNECTED consumed here is not lost: the caller re-checks the channel
+    }
+    return false;
+}
+
+static void ap_follow_task(void *pvParameters)
+{
+    while (1) {
+        uint8_t channel = app_sta_channel_get();
+
+        if (channel != 0 && channel != g_ap_channel) {
+            printf("[MAC_NAT] Upstream is on channel %d, moving AP from channel %d\r\n",
+                   channel, g_ap_channel);
+
+            g_ap_ready = false;
+            vTaskDelay(pdMS_TO_TICKS(50)); // let frames already being forwarded finish
+            wifi_mgmr_ap_stop(NULL);
+            if (!wait_ap_stopped()) {
+                // AP state unknown: a reboot brings everything up on the right channel
+                printf("[MAC_NAT] AP did not stop in time, rebooting\r\n");
+                hal_reboot();
+            }
+            refresh_nat_entries(); // all clients were disconnected
+            app_ap_init(g_ap_ssid, g_ap_key, channel);
+            continue; // upstream may have moved again meanwhile
+        }
+
+        xTaskNotifyWait(0, 0xFFFFFFFF, NULL, portMAX_DELAY);
+        vTaskDelay(pdMS_TO_TICKS(500)); // let the connection state settle
+    }
+}
+
+// Keep the AP on the upstream channel. Call once, after app_ap_init().
+void app_ap_follow_start(void)
+{
+    if (xTaskCreate(ap_follow_task, "AP_Follow", 1024, NULL, tskIDLE_PRIORITY + 2,
+                    &g_ap_follow_task) != pdPASS) {
+        printf("[MAC_NAT] Error: could not start AP channel follow task\r\n");
+    }
+}
+
+// Called from the Wi-Fi event handler. The restart itself runs in ap_follow_task because
+// it waits for AP_STOPPED, which is delivered by that same event loop.
+void app_on_sta_connected(void)
+{
+    if (g_ap_follow_task) xTaskNotify(g_ap_follow_task, AP_FOLLOW_EVT_STA_CONNECTED, eSetBits);
+}
+
+void app_on_ap_stopped(void)
+{
+    if (g_ap_follow_task) xTaskNotify(g_ap_follow_task, AP_FOLLOW_EVT_AP_STOPPED, eSetBits);
 }
 
 // 3. Recovery AP-Only Mode Initialization
