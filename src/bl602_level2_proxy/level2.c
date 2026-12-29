@@ -187,10 +187,12 @@ void net_log_packet(bool is_tx, const uint8_t *frame, uint16_t len) {
 			bool is_get = (len >= payload_offset + 4) && 
 						  (memcmp(&frame[payload_offset], "GET ", 4) == 0);
 
+			// Plain TCP segments are not logged: formatting every one costs CPU on the forwarding path
+			if (!is_get) return;
+
 			snprintf(log_entry, sizeof(log_entry),
-					 "[%us][%s][%s] %d.%d.%d.%d:%u -> %d.%d.%d.%d:%u (payload: %d bytes)\n",
+					 "[%us][%s][HTTP GET] %d.%d.%d.%d:%u -> %d.%d.%d.%d:%u (payload: %d bytes)\n",
 					 (unsigned int)sec, is_tx ? "TX" : "RX",
-					 is_get ? "HTTP GET" : "TCP",
 					 frame[ip_offset + 12], frame[ip_offset + 13], frame[ip_offset + 14], frame[ip_offset + 15], src_port,
 					 frame[ip_offset + 16], frame[ip_offset + 17], frame[ip_offset + 18], frame[ip_offset + 19], dst_port,
 					 (len > payload_offset) ? (len - payload_offset) : 0);
